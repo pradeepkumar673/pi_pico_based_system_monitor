@@ -3,7 +3,7 @@ monitor.py - Runs on your PC (Windows/Linux/macOS, NVIDIA GPU required for
 GPU stats). Reads CPU/RAM/GPU/FPS stats and streams them to the Pico 2W over
 USB serial, in the format the Pico's main.py expects:
 
-    gpu_usage,gpu_temp,cpu_usage,ram_usage,fps\n
+    gpu_usage,gpu_temp,cpu_usage,ram_usage,fps,down_bytes_s,up_bytes_s\n
 
 Install dependencies first:
     pip install pyserial psutil pynvml
@@ -47,6 +47,11 @@ except ImportError:
 BAUD_RATE = 115200          # USB CDC ignores the actual baud value, but pyserial needs one
 SEND_INTERVAL = 1.0         # seconds between updates (0.5-1.0 recommended)
 GPU_INDEX = 0                # change if you have multiple GPUs and want a different one
+NET_INTERFACE = None         # None = sum all adapters (except loopback). To track ONE adapter
+                             # (recommended if you use a VPN / virtual adapters, which can
+                             # double-count traffic), set its exact name, e.g. "Wi-Fi" or
+                             # "Ethernet". Run `python -c "import psutil;print(list(psutil.net_io_counters(pernic=True)))"`
+                             # to see the names.
 
 
 # ============================================================
@@ -281,6 +286,47 @@ class RTSSReader:
 
 
 # ============================================================
+# NETWORK SPEED (download / upload in bytes per second)
+# ============================================================
+class NetMeter:
+    """Turns psutil's cumulative byte counters into bytes/second."""
+
+    def __init__(self, interface=None):
+        self.interface = interface
+        if interface is not None and interface not in psutil.net_io_counters(pernic=True):
+            print(f"Network adapter {interface!r} not found - summing all adapters instead.")
+            print("Available:", ", ".join(psutil.net_io_counters(pernic=True).keys()))
+            self.interface = None
+        self.last_rx, self.last_tx = self._counters()
+        self.last_t = time.time()
+
+    def _counters(self):
+        per_nic = psutil.net_io_counters(pernic=True)
+        if self.interface is not None:
+            c = per_nic.get(self.interface)
+            return (c.bytes_recv, c.bytes_sent) if c else (0, 0)
+        rx = tx = 0
+        for name, c in per_nic.items():
+            if "loopback" in name.lower() or name.lower() == "lo":
+                continue
+            rx += c.bytes_recv
+            tx += c.bytes_sent
+        return rx, tx
+
+    def read(self):
+        """Returns (down_bytes_per_s, up_bytes_per_s) as ints since the last call."""
+        rx, tx = self._counters()
+        now = time.time()
+        dt = now - self.last_t
+        if dt <= 0:
+            return 0, 0
+        down = max(0, int((rx - self.last_rx) / dt))   # max(0, ...) handles counter resets
+        up = max(0, int((tx - self.last_tx) / dt))
+        self.last_rx, self.last_tx, self.last_t = rx, tx, now
+        return down, up
+
+
+# ============================================================
 # MAIN LOOP
 # ============================================================
 def main():
@@ -291,6 +337,8 @@ def main():
         print("RTSS shared memory connected - FPS will follow whatever game is in focus.")
     else:
         print("RTSS not available - FPS will show as 0 until it's installed/running.")
+
+    net = NetMeter(NET_INTERFACE)
 
     # Prime psutil's CPU counter - the first call always returns 0.0/garbage.
     psutil.cpu_percent(interval=None)
@@ -305,8 +353,9 @@ def main():
             ram_usage = int(psutil.virtual_memory().percent)
             gpu_usage, gpu_temp = get_gpu_stats(gpu_handle)
             fps = rtss.get_fps()
+            net_down, net_up = net.read()
 
-            line = f"{gpu_usage},{gpu_temp},{cpu_usage},{ram_usage},{fps}\n"
+            line = f"{gpu_usage},{gpu_temp},{cpu_usage},{ram_usage},{fps},{net_down},{net_up}\n"
 
             try:
                 ser.write(line.encode("utf-8"))
