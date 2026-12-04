@@ -3,7 +3,7 @@ monitor.py - Runs on your PC (Windows/Linux/macOS, NVIDIA GPU required for
 GPU stats). Reads CPU/RAM/GPU/FPS stats and streams them to the Pico 2W over
 USB serial, in the format the Pico's main.py expects:
 
-    gpu_usage,gpu_temp,cpu_usage,ram_usage,fps,down_bytes_s,up_bytes_s\n
+    gpu_usage,gpu_temp,cpu_usage,ram_usage,fps,down_bytes_s,up_bytes_s,local_dt,uptime_s\n
 
 Install dependencies first:
     pip install pyserial psutil pynvml
@@ -27,6 +27,7 @@ Run:
 """
 
 import ctypes
+from datetime import datetime
 import mmap
 import sys
 import time
@@ -117,15 +118,16 @@ def init_gpu():
 
 
 def get_gpu_stats(handle):
-    """Returns (usage_percent, temperature_c) as ints. Falls back to (0, 0)."""
+    """Returns (usage_percent, temperature_c) as ints, or (None, None) if unavailable."""
     if handle is None:
-        return 0, 0
+        return None, None
     try:
         util = pynvml.nvmlDeviceGetUtilizationRates(handle)
         temp = pynvml.nvmlDeviceGetTemperature(handle, pynvml.NVML_TEMPERATURE_GPU)
-        return int(util.gpu), int(temp)
+        usage = max(0, min(100, int(round(util.gpu))))
+        return usage, int(round(temp))
     except Exception:
-        return 0, 0
+        return None, None
 
 
 # ============================================================
@@ -199,11 +201,13 @@ class RTSSReader:
     def __init__(self):
         self.mm = None
         self.available = False
+        self._last_open_attempt = 0.0
         self._open()
 
     def _open(self):
+        self._last_open_attempt = time.monotonic()
         if sys.platform != "win32":
-            print("RTSS shared memory is Windows-only - FPS will show as 0 on this OS.")
+            print("RTSS shared memory is Windows-only - FPS unavailable on this OS.")
             return
         try:
             # access=mmap.ACCESS_READ is required: Python's mmap defaults to
@@ -264,7 +268,13 @@ class RTSSReader:
         return active
 
     def get_fps(self):
-        """Returns an int FPS for whatever game is currently focused, or 0."""
+        """Returns int FPS for focused game, 0 if none active, or None if RTSS unavailable."""
+        if not self.available:
+            if time.monotonic() - self._last_open_attempt >= 10.0:
+                self._open()
+            if not self.available:
+                return None
+
         active = self._read_active_entries()
         if not active:
             return 0
@@ -298,38 +308,146 @@ class NetMeter:
             print("Available:", ", ".join(psutil.net_io_counters(pernic=True).keys()))
             self.interface = None
         self.last_rx, self.last_tx = self._counters()
-        self.last_t = time.time()
+        self.last_t = time.monotonic()
 
     def _counters(self):
-        per_nic = psutil.net_io_counters(pernic=True)
+        try:
+            per_nic = psutil.net_io_counters(pernic=True)
+        except Exception:
+            return None, None
         if self.interface is not None:
             c = per_nic.get(self.interface)
-            return (c.bytes_recv, c.bytes_sent) if c else (0, 0)
+            return (c.bytes_recv, c.bytes_sent) if c else (None, None)
+        if not per_nic:
+            return None, None
         rx = tx = 0
+        found = False
         for name, c in per_nic.items():
             if "loopback" in name.lower() or name.lower() == "lo":
                 continue
             rx += c.bytes_recv
             tx += c.bytes_sent
-        return rx, tx
+            found = True
+        return (rx, tx) if found else (None, None)
 
     def read(self):
-        """Returns (down_bytes_per_s, up_bytes_per_s) as ints since the last call."""
+        """Returns (down_bytes_per_s, up_bytes_per_s) as ints, or (None, None) if unavailable."""
         rx, tx = self._counters()
-        now = time.time()
+        now = time.monotonic()
+        if rx is None or tx is None:
+            self.last_rx, self.last_tx, self.last_t = None, None, now
+            return None, None
+        if self.last_rx is None or self.last_tx is None:
+            self.last_rx, self.last_tx, self.last_t = rx, tx, now
+            return 0, 0
         dt = now - self.last_t
         if dt <= 0:
-            return 0, 0
-        down = max(0, int((rx - self.last_rx) / dt))   # max(0, ...) handles counter resets
-        up = max(0, int((tx - self.last_tx) / dt))
+            return None, None
+        down = max(0, int(round((rx - self.last_rx) / dt)))   # max(0, ...) handles counter resets
+        up = max(0, int(round((tx - self.last_tx) / dt)))
         self.last_rx, self.last_tx, self.last_t = rx, tx, now
         return down, up
+
+
+# ============================================================
+# SINGLE-INSTANCE LOCK & WINDOWS UPTIME / LOCAL TIME
+# ============================================================
+ERROR_ALREADY_EXISTS = 183
+MUTEX_NAME = "Local\\PicoSystemMonitorMutex"
+
+
+def acquire_single_instance():
+    """Return a mutex handle on Windows, or None if another instance is running."""
+    if sys.platform != "win32":
+        return True
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
+        kernel32.CreateMutexW.restype = ctypes.c_void_p
+        handle = kernel32.CreateMutexW(None, False, MUTEX_NAME)
+        if not handle:
+            return True
+        if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
+            kernel32.CloseHandle(handle)
+            return None
+        return handle
+    except Exception:
+        return True
+
+
+def release_single_instance(handle):
+    """Release the Windows single-instance mutex if held."""
+    if sys.platform != "win32" or not handle or handle is True:
+        return
+    try:
+        ctypes.windll.kernel32.CloseHandle(handle)
+    except Exception:
+        pass
+
+
+def get_uptime_seconds():
+    """Return Windows/OS uptime in whole seconds, or -1 if unavailable."""
+    if sys.platform == "win32":
+        try:
+            kernel32 = ctypes.windll.kernel32
+            kernel32.GetTickCount64.restype = ctypes.c_uint64
+            return int(kernel32.GetTickCount64() // 1000)
+        except Exception:
+            pass
+    try:
+        return max(0, int(time.time() - psutil.boot_time()))
+    except Exception:
+        return -1
+
+
+def get_local_datetime_str():
+    """Return PC local date/time string as 'YYYY-MM-DD HH:MM:SS Day'."""
+    try:
+        return datetime.now().strftime("%Y-%m-%d %H:%M:%S %a")
+    except Exception:
+        return time.strftime("%Y-%m-%d %H:%M:%S %a")
+
+
+def get_cpu_usage():
+    """Return overall CPU usage percentage as int, or None if unavailable."""
+    try:
+        return max(0, min(100, int(round(psutil.cpu_percent(interval=None)))))
+    except Exception:
+        return None
+
+
+def get_ram_usage():
+    """Return physical RAM usage percentage as int, or None if unavailable."""
+    try:
+        return max(0, min(100, int(round(psutil.virtual_memory().percent))))
+    except Exception:
+        return None
+
+
+def wire_int(val):
+    """Encode a real integer reading, or -1 when unavailable."""
+    return -1 if val is None else int(val)
+
+
+def sleep_for_next_tick(interval):
+    """Sleep until the next update tick, aligning 1s loops to whole seconds."""
+    if interval == 1.0:
+        frac = time.time() % 1.0
+        delay = (1.02 - frac) if frac < 0.90 else (2.02 - frac)
+        time.sleep(max(0.1, delay))
+    else:
+        time.sleep(interval)
 
 
 # ============================================================
 # MAIN LOOP
 # ============================================================
 def main():
+    instance_mutex = acquire_single_instance()
+    if instance_mutex is None:
+        print("Pico System Monitor is already running.")
+        return 0
+
     gpu_handle = init_gpu()
 
     rtss = RTSSReader()
@@ -349,13 +467,20 @@ def main():
     print("Streaming stats to Pico. Press Ctrl+C to stop.")
     try:
         while True:
-            cpu_usage = int(psutil.cpu_percent(interval=None))
-            ram_usage = int(psutil.virtual_memory().percent)
+            cpu_usage = get_cpu_usage()
+            ram_usage = get_ram_usage()
             gpu_usage, gpu_temp = get_gpu_stats(gpu_handle)
             fps = rtss.get_fps()
             net_down, net_up = net.read()
+            local_dt = get_local_datetime_str()
+            uptime_s = get_uptime_seconds()
 
-            line = f"{gpu_usage},{gpu_temp},{cpu_usage},{ram_usage},{fps},{net_down},{net_up}\n"
+            line = (
+                f"{wire_int(gpu_usage)},{wire_int(gpu_temp)},"
+                f"{wire_int(cpu_usage)},{wire_int(ram_usage)},"
+                f"{wire_int(fps)},{wire_int(net_down)},{wire_int(net_up)},"
+                f"{local_dt},{uptime_s}\n"
+            )
 
             try:
                 ser.write(line.encode("utf-8"))
@@ -368,7 +493,7 @@ def main():
                 ser = connect_to_pico()
                 continue
 
-            time.sleep(SEND_INTERVAL)
+            sleep_for_next_tick(SEND_INTERVAL)
 
     except KeyboardInterrupt:
         print("\nStopping.")
@@ -382,6 +507,7 @@ def main():
                 pynvml.nvmlShutdown()
             except Exception:
                 pass
+        release_single_instance(instance_mutex)
 
 
 if __name__ == "__main__":
